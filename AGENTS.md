@@ -4,11 +4,12 @@
 
 For the colleague-facing engineering and agent-review defaults, see the [CAIL Fleet Engineering and Review Practice](https://github.com/CUNY-AI-Lab/cail-knowledge-base/pull/27). This is recommended unless this repository's own contract or CI makes a rule mandatory. Use Luna workers for bounded independent tasks and Astra for an independent review of substantial or load-bearing changes; keep one primary owner responsible for the combined result and real-path verification.
 
-- Owns stable CAIL subject derivation for trusted authentication boundaries and exact RS256 identity-JWT verification from supplied JWKS material.
+- Owns stable CAIL subject derivation for trusted authentication boundaries and exact RS256 or ML-DSA identity-JWT verification from supplied JWKS material.
 - `deriveCailSubject` and app-subject helpers accept trusted issuer/subject inputs; they never authenticate request data or headers.
 - Load verifier configuration first; only its immutable snapshot may reach `verifyIdentityJwt`.
 - Configuration failures are operator inputs; invalid tokens return `null` without exposing a reason or performing network access.
-- Verification requires the configured issuer and audience, an eligible public RSA key, RS256, registered claims, and a canonical subject.
+- Verification requires the configured issuer and audience, an eligible public key (RSA for RS256, or RFC 9964 `AKP` for one ML-DSA level), a token `alg` equal to its kid's key algorithm, registered claims, and a canonical subject.
+- An ML-DSA key that the runtime does not support loads as `runtime_unsupported`, not `jwks_malformed`. Tests and the packed consumer need Node 24.7+ and Bun 1.4+.
 - `cail:gateway` is an identity-only audience; Registry/Gateway owns model and accounting policy. Keyring helpers parse transport shape and require separate gateway-leg verification before forwarding.
 - Callers own the authentication boundary, request-header handling, audience choice, JWKS loading/rotation, sessions, and token minting.
 - Do not add request-header identity, session or API-key authority, model routing, provider state, quota enforcement, or accounting behavior.

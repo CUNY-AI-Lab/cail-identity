@@ -47,23 +47,33 @@ const subject = await deriveCailSubject({
 });
 assert.equal(isCailPrincipalSubject(subject), true);
 const issuer = await createTestIdentityIssuer();
+assert.equal(issuer.alg, "ML-DSA-87");
+const rsaIssuer = await createTestIdentityIssuer({
+  alg: "RS256",
+  kid: "packed-consumer-rsa",
+});
 const loaded = await loadIdentityVerifierConfig({
   issuer: issuer.issuer,
-  jwks: issuer.jwksJson,
+  jwks: rsaIssuer.jwksJson,
+  jwksNext: issuer.jwksJson,
   expectedAudience: "cail:packed-consumer",
 });
 assert.equal(loaded.ok, true);
 const owner = canonicalTestSubject("packed-consumer");
-const valid = await issuer.mintIdentityJwt({
-  subject: owner,
-  audience: "cail:packed-consumer",
-});
-assert.equal((await verifyIdentityJwt(valid, loaded.config))?.subject, owner);
-const wrongAudience = await issuer.mintIdentityJwt({
-  subject: owner,
-  audience: "cail:another-consumer",
-});
-assert.equal(await verifyIdentityJwt(wrongAudience, loaded.config), null);
+for (const signer of [issuer, rsaIssuer]) {
+  const valid = await signer.mintIdentityJwt({
+    subject: owner,
+    audience: "cail:packed-consumer",
+  });
+  assert.equal((await verifyIdentityJwt(valid, loaded.config))?.subject, owner);
+  const wrongAudience = await signer.mintIdentityJwt({
+    subject: owner,
+    audience: "cail:another-consumer",
+  });
+  assert.equal(await verifyIdentityJwt(wrongAudience, loaded.config), null);
+}
+const bunVersion = process.versions.bun;
+const runtime = bunVersion === undefined ? `Node ${process.version}` : `Bun ${bunVersion}`;
 console.log(
-  `Installed package exports and JWT verification passed on ${process.version}`,
+  `Installed package exports and RS256 + ML-DSA-87 verification passed on ${runtime}`,
 );

@@ -8,11 +8,12 @@
  * through the real `verifyIdentityJwt` boundary.
  */
 import { createHash } from "node:crypto";
-import { decodeJwt } from "jose";
+import { base64url, decodeJwt, decodeProtectedHeader } from "jose";
 import { describe, expect, it } from "vitest";
 
 import {
   CAIL_CANONICAL_ISSUER,
+  IDENTITY_JWT_ALGORITHMS,
   isCailSubject,
   loadIdentityVerifierConfig,
   verifyIdentityJwt,
@@ -130,6 +131,51 @@ describe("createTestIdentityIssuer", () => {
       verifyIdentityJwt(token, await configFor(alternate, NOW + 30)),
     ).resolves.toMatchObject({ subject: TEST_SUBJECTS.bob });
   });
+
+  it("defaults to an ML-DSA-87 key published as a public AKP JWK", async () => {
+    expect(issuer.alg).toBe("ML-DSA-87");
+    const [jwk] = issuer.jwks.keys;
+    expect(Object.keys(jwk!).sort()).toEqual(
+      ["alg", "key_ops", "kid", "kty", "pub", "use"],
+    );
+    expect(jwk).toMatchObject({ kty: "AKP", alg: "ML-DSA-87", kid: issuer.kid });
+    expect(base64url.decode(String(jwk!.pub))).toHaveLength(2592);
+    const token = await issuer.mintIdentityJwt({ audience: AUD, now: NOW });
+    expect(decodeProtectedHeader(token)).toEqual({
+      alg: "ML-DSA-87",
+      kid: issuer.kid,
+      typ: "JWT",
+    });
+  });
+
+  it.each(IDENTITY_JWT_ALGORITHMS)(
+    "mints %s tokens that verify against the kit's own JWKS",
+    async (alg) => {
+      const kit = await createTestIdentityIssuer({ alg });
+      expect(kit.alg).toBe(alg);
+      const [jwk] = kit.jwks.keys;
+      expect(jwk).toMatchObject({
+        kty: alg === "RS256" ? "RSA" : "AKP",
+        alg,
+        kid: kit.kid,
+      });
+      expect(Object.values(jwk!).every((member) => member !== undefined)).toBe(true);
+      const token = await kit.mintIdentityJwt({ audience: AUD, now: NOW });
+      expect(decodeProtectedHeader(token).alg).toBe(alg);
+      await expect(
+        verifyIdentityJwt(token, await configFor(kit, NOW)),
+      ).resolves.toMatchObject({ subject: TEST_SUBJECTS.alice });
+    },
+  );
+
+  // SAFETY: these rows deliberately bypass the typed fixture contract to
+  // exercise its runtime algorithm validation.
+  it.each(["ES256" as never, "none" as never, "ml-dsa-87" as never, 7 as never, null as never])(
+    "rejects unsupported algorithm %j",
+    async (alg) => {
+      await expect(createTestIdentityIssuer({ alg })).rejects.toThrow(TypeError);
+    },
+  );
 
   it("tokens from one issuer kit never verify against another kit's JWKS", async () => {
     const other = await createTestIdentityIssuer();

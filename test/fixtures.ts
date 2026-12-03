@@ -8,12 +8,16 @@ import {
   type JWK,
 } from "jose";
 
-export interface RsaFixture {
+import type { IdentityJwtAlgorithm } from "../src/index.js";
+
+export interface KeyFixture {
   kid: string;
+  alg: IdentityJwtAlgorithm;
   privateKey: CryptoKey;
   publicJwk: JWK;
   jwks: JSONWebKeySet;
 }
+export type RsaFixture = KeyFixture;
 
 export type JsonValue =
   | boolean
@@ -28,43 +32,60 @@ export type JsonObject = { [key: string]: JsonValue };
 const BASE64URL_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-export async function makeRsaFixture(kid: string): Promise<RsaFixture> {
-  const { privateKey, publicKey } = await generateKeyPair("RS256", {
-    extractable: true,
-  });
-  const publicJwk = {
-    ...(await exportJWK(publicKey)),
-    alg: "RS256",
+/**
+ * A fresh keypair and its public JWK, built from named members so no exported
+ * member with an `undefined` value can reach the JWKS.
+ */
+export async function makeKeyFixture(
+  kid: string,
+  alg: IdentityJwtAlgorithm,
+): Promise<KeyFixture> {
+  const { privateKey, publicKey } = await generateKeyPair(alg);
+  const exported = await exportJWK(publicKey);
+  const members: JWK =
+    alg === "RS256"
+      ? { kty: "RSA", n: exported.n, e: exported.e }
+      : { kty: "AKP", pub: exported.pub };
+  const publicJwk: JWK = {
+    ...members,
+    alg,
     kid,
     key_ops: ["verify"],
     use: "sig",
   };
-  return { kid, privateKey, publicJwk, jwks: { keys: [publicJwk] } };
+  return { kid, alg, privateKey, publicJwk, jwks: { keys: [publicJwk] } };
 }
 
-export async function mintRsaJwt(
+export function makeRsaFixture(kid: string): Promise<RsaFixture> {
+  return makeKeyFixture(kid, "RS256");
+}
+
+/** Sign with the fixture's own algorithm unless `header` overrides `alg`. */
+export async function mintJwt(
   claims: JsonObject,
-  fixture: RsaFixture,
+  fixture: KeyFixture,
   header: JsonObject = {},
 ): Promise<string> {
   return new SignJWT(claims)
-    .setProtectedHeader({ alg: "RS256", kid: fixture.kid, ...header })
+    .setProtectedHeader({ alg: fixture.alg, kid: fixture.kid, ...header })
     .sign(fixture.privateKey);
 }
 
+export const mintRsaJwt = mintJwt;
+
 /**
- * RS256-sign the exact signing input `<header>.<payload>` as given, so a
- * token whose segments the verifier must reject still carries a valid
- * signature and only the rule under test can reject it.
+ * Sign the exact signing input `<header>.<payload>` as given with the
+ * fixture's key, so a token whose segments the verifier must reject still
+ * carries a valid signature and only the rule under test can reject it.
  */
 export async function signSegments(
   headerSegment: string,
   payloadSegment: string,
-  fixture: RsaFixture,
+  fixture: KeyFixture,
 ): Promise<string> {
   const signingInput = `${headerSegment}.${payloadSegment}`;
   const signature = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
+    fixture.alg === "RS256" ? "RSASSA-PKCS1-v1_5" : fixture.alg,
     fixture.privateKey,
     new TextEncoder().encode(signingInput),
   );
