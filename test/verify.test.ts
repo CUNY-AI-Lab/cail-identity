@@ -55,6 +55,14 @@ async function verify(
 const HEADER = encodeJson({ alg: "RS256", kid: oldKey.kid });
 const PAYLOAD = encodeJson(claims({ note: "x" }));
 
+/** Claims JSON whose `name` member is spelled exactly as the raw JSON text given. */
+function payloadWithRawMember(name: string, rawValue: string): string {
+  const json = JSON.stringify(claims({ [name]: undefined }));
+  return base64url.encode(
+    new TextEncoder().encode(`${json.slice(0, -1)},"${name}":${rawValue}}`),
+  );
+}
+
 /** JSON for `value` plus an ignored `note` string member holding a lone 0xff byte. */
 function encodeJsonWithInvalidUtf8(value: JsonObject): string {
   const encoder = new TextEncoder();
@@ -171,6 +179,7 @@ describe("verifyIdentityJwt algorithm and key selection", () => {
   it.each([
     { alg: "none" },
     { alg: "PS256" },
+    { alg: "ML-DSA-87" },
     { alg: "RS256", crit: [] },
     { alg: "RS256", crit: ["b64"], b64: true },
   ])("rejects header %j even with a valid RS256 signature", async (header) => {
@@ -272,15 +281,27 @@ describe("verifyIdentityJwt time", () => {
     },
   );
 
-  it.each([undefined, "9999999", Number.NaN, Number.POSITIVE_INFINITY])(
-    "rejects invalid exp %j",
-    async (exp) => {
-      expect(await verify(await mintRsaJwt(claims({ exp }), oldKey))).toBeNull();
-    },
-  );
+  it("rejects a token without exp", async () => {
+    expect(
+      await verify(await mintRsaJwt(claims({ exp: undefined }), oldKey)),
+    ).toBeNull();
+  });
 
-  it.each(["0", Number.NaN, Number.NEGATIVE_INFINITY])("rejects invalid nbf %j", async (nbf) => {
-    expect(await verify(await mintRsaJwt(claims({ nbf }), oldKey))).toBeNull();
+  // JSON cannot spell NaN; `1e400` is how a non-finite number reaches the
+  // verifier, because JSON.parse reads it as Infinity.
+  it.each([
+    ["exp", '"9999999"'],
+    ["exp", "null"],
+    ["exp", "1e400"],
+    ["nbf", '"0"'],
+    ["nbf", "null"],
+    ["nbf", "-1e400"],
+  ])("rejects invalid %s spelled %s", async (name, rawValue) => {
+    expect(
+      await verify(
+        await signSegments(HEADER, payloadWithRawMember(name, rawValue), oldKey),
+      ),
+    ).toBeNull();
   });
 
   it.each(["0", null, {}, true])("rejects invalid iat %j when present", async (iat) => {

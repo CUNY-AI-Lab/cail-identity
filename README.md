@@ -1,16 +1,33 @@
 # `@cuny-ai-lab/cail-identity`
 
 The shared stable-subject and signed-identity contract for CAIL applications.
-It runs on Web Crypto in Cloudflare Workers, browsers, Bun, and Node 22 or
-newer.
+It runs on Web Crypto in Cloudflare Workers, Bun, and Node.
 
 The package has two deliberately separate jobs:
 
 1. A trusted CUNY authentication boundary can derive the stable pseudonymous
    `cail-…` subject.
-2. CAIL services can verify an RS256 identity JWT containing that subject.
+2. CAIL services can verify an identity JWT containing that subject, signed
+   with RS256 or with ML-DSA (FIPS 204), a post-quantum signature algorithm.
 
 Neither operation trusts request headers or user-supplied identity fields.
+
+## Runtime requirements
+
+To verify ML-DSA tokens, run on a runtime whose Web Crypto implements ML-DSA:
+
+- Cloudflare Workers: add the `webcrypto_modern_algorithms` compatibility
+  flag to the Worker's Wrangler configuration, and to every test
+  configuration that loads this package. Use Wrangler 4.147 or newer with
+  this flag. `@cloudflare/vitest-pool-workers` 0.23.0 bundles a workerd that is
+  too old; use `@cloudflare/vitest-plugin` for Workers test pools.
+- Node 24.7 or newer.
+- Bun 1.4 or newer.
+
+On runtimes without ML-DSA, the loader still accepts a JWKS that contains
+only RSA keys, and the verifier accepts RS256 tokens. A JWKS that contains an
+ML-DSA key fails to load there with the `runtime_unsupported` reason described
+below.
 
 ## Installation
 
@@ -19,10 +36,47 @@ The package is published to the public npm registry as
 mapping or token is needed:
 
 ```
-bun add @cuny-ai-lab/cail-identity@5.2.6
+bun add @cuny-ai-lab/cail-identity@6.0.0
 ```
 
 Pin an exact published release. Releases use the workflow described below.
+
+## Upgrading from 5.x
+
+In 6.0.0 the verifier accepts ML-DSA identity JWTs as well as RS256.
+
+Breaking changes:
+
+- `IdentityVerifierConfigErrorReason` gains `runtime_unsupported`. Handle it
+  like the other reasons: answer 503 and log the reason.
+- `createTestIdentityIssuer()` now creates an ML-DSA-87 key. For an RSA kit,
+  pass `{ alg: "RS256" }`; change tests that read the kit's JWKS expecting
+  `kty: "RSA"` or `n`/`e`. Run ML-DSA kits on an ML-DSA runtime; in Workers
+  test configurations, add the compatibility flag.
+- `engines.node` is `>=24.7`; CI runs on Node 24 and Bun 1.4.
+- `jose` is 6.2.18.
+
+Additions:
+
+- RFC 9964 `AKP` JWKS keys with `alg` `ML-DSA-44`, `ML-DSA-65`, or
+  `ML-DSA-87`, verified per kid (see Verification contract).
+- The optional `jwksNext` loader input (`CAIL_IDENTITY_JWKS_NEXT`).
+- `IDENTITY_JWT_ALGORITHMS` and the `IdentityJwtAlgorithm` type.
+- The `alg` option (`CreateTestIdentityIssuerOptions`) and the `alg` property
+  of `TestIdentityIssuer`.
+- Keyring legs may be up to 16 KiB (was 8 KiB).
+
+A 5.x verifier rejects the whole JWKS once it contains an ML-DSA key, and
+the service answers 503. Upgrade every receiver in this order:
+
+1. Add the `webcrypto_modern_algorithms` flag (Workers) or move to Node 24.7+
+   or Bun 1.4+, in production and test configurations.
+2. Pin 6.0.0, pass `jwksNext: env.CAIL_IDENTITY_JWKS_NEXT`, and deploy with
+   the JWKS unchanged (RSA only). Nothing changes for current tokens.
+3. Only after that deployment is live, set `CAIL_IDENTITY_JWKS` to the RSA key
+   plus the ML-DSA public key. If the service then reports
+   `runtime_unsupported`, the runtime lacks ML-DSA; restore the RSA-only
+   JWKS and fix step 1.
 
 ## Auth and SSO failure envelope
 
@@ -143,6 +197,7 @@ import {
 
 const loaded = await loadIdentityVerifierConfig({
   jwks: env.CAIL_IDENTITY_JWKS,
+  jwksNext: env.CAIL_IDENTITY_JWKS_NEXT,
   issuer: env.CAIL_IDENTITY_ISSUER,
   expectedAudience: "cail:agent-studio",
   supportedIssuers: [CAIL_CANONICAL_ISSUER],
@@ -185,29 +240,67 @@ clock tolerance from 0 through 300 seconds, and a nonempty JWKS. The default
 issuer authority contains only the canonical standalone Doorway issuer;
 callers may supply an exact canonical authority list.
 
-Every JWKS key must be an eligible public RSA RS256 signing key with canonical
-Base64urlUInt `n` and `e`, a nonempty `kid`, and no private material. The
-modulus must be an odd integer of at least 2048 bits. The exponent must be an
-odd integer from 3 through JavaScript's maximum safe integer; the normal
-`65537` exponent is accepted. These eligibility checks run before Web Crypto
-key import because import alone does not enforce them. Kids must be globally
-distinct. JWKS input is parsed from JSON so key fields have own-data semantics,
+Each JWKS key has a nonempty `kid`, no private material, `use` absent or
+`sig`, `key_ops` absent or exactly `["verify"]`, and `ext` absent or a
+boolean. Each key is one of two kinds, and its kind fixes the one algorithm
+it verifies:
+
+| Key | `kty` | `alg` | Public key | Verifies |
+|---|---|---|---|---|
+| RSA | `RSA` | absent or `RS256` | canonical Base64urlUInt `n` and `e` | `RS256` |
+| ML-DSA ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) | `AKP` | `ML-DSA-44`, `ML-DSA-65`, or `ML-DSA-87` (required) | canonical base64url `pub` of 1312, 1952, or 2592 bytes for that level | that `alg` |
+
+The RSA modulus must be an odd integer of at least 2048 bits. The exponent
+must be an odd integer from 3 through JavaScript's maximum safe integer; the
+normal `65537` exponent is accepted. A key containing any private member (`d`,
+`p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, or the AKP seed `priv`), any other
+`kty`, or any other `alg` makes the whole JWKS a configuration error. These
+eligibility checks run before Web Crypto key import because import alone does
+not enforce them. Kids must be distinct within each JWKS document; across
+`jwks` and `jwksNext` a kid may repeat only for the same key (see Key rotation
+below). JWKS input is parsed from JSON so key fields have own-data semantics,
 then frozen and imported before the snapshot is returned. The verifier never
 follows `jku`, `x5u`, or any other token-controlled URL. Signature and
 registered-claim verification use
 [`jose`](https://github.com/panva/jose).
 
-With a valid snapshot, the verifier accepts a canonical three-part JWT with
-`alg: "RS256"`, a known nonempty `kid`, finite `exp`, optional finite `nbf`,
-the exact scalar audience and issuer, and a canonical CAIL subject. Invalid
-tokens resolve to `null` without exposing a failure oracle. Passing a
-forged/non-loader config throws a configuration error.
-The verifier performs no network access, JWKS refresh, logging, or token
-minting.
+With a valid snapshot, the verifier accepts a canonical three-part JWT with a
+known nonempty `kid`, a header `alg` equal to that kid's key algorithm, no
+`crit`, `b64` absent or `true`, finite `exp`, optional finite `nbf`, the exact
+scalar audience and issuer, and a canonical CAIL subject. An RS256 token that
+names an ML-DSA kid, an ML-DSA token that names an RSA kid, or a token whose
+ML-DSA level differs from its key's is rejected. Invalid tokens resolve to
+`null` without exposing a failure oracle. Passing a forged/non-loader config
+throws a configuration error. The verifier performs no network access, JWKS
+refresh, logging, or token minting.
+
+### Key rotation and `jwksNext`
 
 Callers own bounded JWKS loading and rotation. Publish old and new public keys
 under distinct `kid` values during an overlap, switch the signer, then remove
 the old key after issued tokens and clock tolerance have expired.
+
+Cloudflare limits each Worker variable or secret to 5 KB. One RSA key plus
+one ML-DSA-87 key (about 4 KB of JSON) fits in `CAIL_IDENTITY_JWKS`; two
+ML-DSA-87 keys do not. The optional `jwksNext` input, conventionally the
+`CAIL_IDENTITY_JWKS_NEXT` variable, holds a second JWKS document that the
+loader merges with `jwks`:
+
+1. Put the incoming key in `CAIL_IDENTITY_JWKS_NEXT` on every receiver.
+2. Switch the signer to the incoming key.
+3. After the overlap, set `CAIL_IDENTITY_JWKS` to the incoming key alone.
+4. Delete `CAIL_IDENTITY_JWKS_NEXT`.
+
+Each step changes one variable, and every intermediate state loads. Between
+steps 3 and 4 the incoming key appears in both documents, which is allowed:
+a kid may repeat across `jwks` and `jwksNext` when both entries name the same
+algorithm and public key. A kid that repeats within one document, or identifies two
+different keys, is `jwks_malformed`.
+
+`jwks` is required; `jwksNext` is optional. Leave `jwksNext` `undefined` (an
+unset variable) when it is not in use. Any supplied value, including an empty
+string, must be a JWKS with at least one eligible key; otherwise loading fails
+with `jwks_malformed`.
 
 The exact `aud: "cail:gateway"` identity leg uses this same identity-only
 shape. Model access and accounting policy are owned by Registry/Gateway after
@@ -238,9 +331,18 @@ const identity = await verifyIdentityJwt(token, loaded.config);
 ```
 
 The loader returns config-invalid as a value and does not throw for invalid
-caller input. Empty JWKS, empty objects, duplicate kids, private keys, and structurally
-ineligible keys are configuration failures. Per-token unknown kids and bad
+caller input. Empty JWKS, empty objects, duplicate kids (within a document,
+or naming different keys across `jwks` and `jwksNext`), private keys, and
+structurally ineligible keys are `jwks_malformed`. Per-token unknown kids, algorithm mismatches, and bad
 signatures remain token failures.
+
+`runtime_unsupported` means the JWKS is well formed but contains an ML-DSA key
+that this runtime cannot import: a Worker without the
+`webcrypto_modern_algorithms` compatibility flag, Node before 24.7, or Bun
+before 1.4. The loader attempts the import and returns this reason instead of
+`jwks_malformed` when the import throws a `NotSupportedError`, or when
+`SubtleCrypto.supports` reports the algorithm as unsupported where that method
+exists. Fix the runtime, or restore an RSA-only JWKS.
 
 ## Platform role
 
@@ -271,7 +373,8 @@ acts on their behalf. Forwarding the application's own token to the gateway is
 the token-passthrough anti-pattern and fails exact-audience verification by
 design. The keyring is the sanctioned alternative: the issuing doorway mints
 every leg in one sign-in event and delivers them as two headers, one compact
-JWS each.
+JWS each. A leg may be up to 16 KiB (16,384 characters); ML-DSA-87 legs are
+about 6.5 KB.
 
 - `x-cail-identity-jwt` — the token addressed to the receiving application's
   own audience.
@@ -308,7 +411,7 @@ import {
 const owner = canonicalTestSubject("owner");          // cail-<32 lowercase hex>
 const other = TEST_SUBJECTS.bob;                      // ready-made, distinct
 
-// An in-memory RS256 issuer whose tokens verify via verifyIdentityJwt.
+// An in-memory ML-DSA-87 issuer whose tokens verify via verifyIdentityJwt.
 const issuer = await createTestIdentityIssuer();
 const jwt = await issuer.mintIdentityJwt({
   audience: "cail:agent-studio",
@@ -356,9 +459,17 @@ await issuer.mintIdentityJwt({
 });
 ```
 
-The kit signs REAL RS256 tokens only. It will never mint `alg:"none"`,
-non-RS256 algorithms, or wrong-key signatures — genuinely malformed shapes
-stay consumer-local by design.
+The kit's key is ML-DSA-87 by default, the level chosen for Doorway's
+tokens. Pass `alg` to choose `RS256`, `ML-DSA-44`, or `ML-DSA-65` instead;
+for existing RS256 tests, use `createTestIdentityIssuer({ alg: "RS256" })`.
+Run ML-DSA kits on an ML-DSA runtime (see Runtime requirements); in Workers
+test configurations, add the compatibility flag. The kit's public JWK
+carries only `kty`, `alg`, `kid`, `use`, `key_ops`, and the public members
+(`n`/`e` or `pub`).
+
+The kit signs REAL tokens with its own key and algorithm only. It will never
+mint `alg:"none"`, a header `alg` other than its key's, or wrong-key
+signatures; consumers build other malformed tokens in their own tests.
 
 ## Principal contract
 
@@ -385,8 +496,10 @@ package, runs the TypeScript and standalone LuaJIT derivation tests, and checks
 an actual packed tarball installed in a disposable consumer with lifecycle
 scripts disabled. The consumer exercises public runtime and testing exports,
 packaged JSON and Lua contracts, subject derivation, and valid and wrong-audience
-JWTs, then typechecks those imports against installed declarations. CI runs the
-consumer on Node 22; lint uses Bun to load the TypeScript Oxlint configuration.
+RS256 and ML-DSA-87 JWTs across `jwks` and `jwksNext`, then typechecks those
+imports against installed declarations. CI runs the tests on Node 24 and the
+consumer on Node 24 and Bun 1.4; lint uses Bun to load the TypeScript Oxlint
+configuration.
 Resolve lint findings at the parsing or contract
 boundary; do not suppress them, hide them behind generic wrappers, or add a
 `SAFETY` comment unless it names the runtime invariant established immediately

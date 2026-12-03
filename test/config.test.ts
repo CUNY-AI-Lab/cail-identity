@@ -28,6 +28,7 @@ const { n, e } = key.publicJwk;
 
 type ConfigTestOverrides = {
   jwks?: JsonValue;
+  jwksNext?: JsonValue;
   issuer?: JsonValue;
   expectedAudience?: JsonValue;
   supportedIssuers?: JsonValue;
@@ -213,9 +214,14 @@ describe("loadIdentityVerifierConfig JWKS errors", () => {
   it.each<[string, JsonObject]>([
     ["non-RSA kty", { kty: "EC" }],
     ["non-RS256 alg", { alg: "RS512" }],
+    ["ML-DSA alg on an RSA key", { alg: "ML-DSA-87" }],
+    ["AKP private seed on an RSA key", { priv: "c2VlZA" }],
     ["encryption use", { use: "enc" }],
     ["key_ops without verify", { key_ops: ["sign"] }],
     ["duplicate key_ops", { key_ops: ["verify", "verify"] }],
+    ["key_ops with a signing usage", { key_ops: ["verify", "sign"] }],
+    ["empty key_ops", { key_ops: [] }],
+    ["non-boolean ext", { ext: "yes" }],
     ["empty modulus", { n: "" }],
     ["private exponent", { d: "private-material" }],
     ["symmetric key material", { k: "c2VjcmV0LWtleQ" }],
@@ -393,6 +399,7 @@ describe("immutable snapshots and hostile accessors", () => {
     const counts = new Map<string, number>();
     const valid: JsonObject = {
       jwks: JSON.stringify(key.jwks),
+      jwksNext: JSON.stringify(otherKey.jwks),
       issuer: ISS,
       expectedAudience: AUD,
       supportedIssuers: [ISS],
@@ -401,6 +408,7 @@ describe("immutable snapshots and hostile accessors", () => {
     };
     const later: JsonObject = {
       jwks: '{"keys":[]}',
+      jwksNext: '{"keys":[]}',
       issuer: "https://evil.example/",
       expectedAudience: ["wrong"],
       supportedIssuers: [],
@@ -422,9 +430,13 @@ describe("immutable snapshots and hostile accessors", () => {
     }
 
     const result = await loadIdentityVerifierConfig(hostile);
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      ok: true,
+      config: { keyIds: [key.kid, otherKey.kid] },
+    });
     expect(Object.fromEntries(counts)).toEqual({
       jwks: 1,
+      jwksNext: 1,
       issuer: 1,
       expectedAudience: 1,
       supportedIssuers: 1,

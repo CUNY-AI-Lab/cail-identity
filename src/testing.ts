@@ -14,8 +14,8 @@
  *   - {@link canonicalTestSubject} — deterministic, structurally canonical
  *     subject from a readable seed. No hand-maintained hex literals.
  *   - {@link TEST_SUBJECTS} — ready-made distinct canonical subjects.
- *   - {@link createTestIdentityIssuer} — an in-memory RS256 issuer whose
- *     minted identity JWTs verify against its own JWKS via
+ *   - {@link createTestIdentityIssuer} — an in-memory ML-DSA (default) or
+ *     RS256 issuer whose minted identity JWTs verify against its own JWKS via
  *     `verifyIdentityJwt`, for tests that exercise the real verification
  *     boundary.
  *
@@ -27,6 +27,8 @@ import { SignJWT, exportJWK, generateKeyPair, type JSONWebKeySet, type JWK } fro
 
 import {
   CAIL_CANONICAL_ISSUER,
+  IDENTITY_JWT_ALGORITHMS,
+  type IdentityJwtAlgorithm,
 } from "./index.js";
 import {
   plainRecordFrom,
@@ -182,7 +184,7 @@ export const TEST_OPERATIONAL_SUBJECTS = {
 } as const;
 
 // ---------------------------------------------------------------------------
-// In-memory RS256 test identity issuer
+// In-memory test identity issuer
 // ---------------------------------------------------------------------------
 
 export interface MintTestIdentityJwtOptions {
@@ -217,7 +219,7 @@ export interface MintTestIdentityJwtOptions {
    * custom claim, or pass `undefined` as a value to OMIT a claim the other
    * options would have set (e.g. `{ exp: undefined }` mints a token with no
    * `exp`). Payload only — the protected header stays
-   * `{ alg: "RS256", kid, typ: "JWT" }`; genuinely malformed shapes
+   * `{ alg: <the kit's alg>, kid, typ: "JWT" }`; genuinely malformed shapes
    * (alg tampering, wrong-key signatures) are intentionally out of scope.
    */
   claims?: TestClaimRecord;
@@ -233,53 +235,92 @@ export type TestClaimValue =
   | undefined;
 export type TestClaimRecord = { [key: string]: TestClaimValue };
 
+export interface CreateTestIdentityIssuerOptions {
+  /** Key id for the JWKS entry and token headers. Default `cail-test-identity-key`. */
+  kid?: string;
+  /** Default `iss` of minted tokens. Default {@link CAIL_CANONICAL_ISSUER}. */
+  issuer?: string;
+  /**
+   * Signing algorithm. Default `ML-DSA-87`, the level chosen for Doorway's
+   * tokens. Pass `RS256` for an RSA key. ML-DSA needs a runtime with ML-DSA
+   * Web Crypto (Node 24.7+, Bun 1.4+, or workerd with
+   * `webcrypto_modern_algorithms`).
+   */
+  alg?: IdentityJwtAlgorithm;
+}
+
 export interface TestIdentityIssuer {
   /** The key id present in both the JWKS and every minted token header. */
   kid: string;
+  /** The algorithm of the kit's key and of every minted token header. */
+  alg: IdentityJwtAlgorithm;
   /** The default `iss` of minted tokens — allow it when loading verifier config. */
   issuer: string;
   /** Public JWKS that verifies this kit's tokens (pass to `verifyIdentityJwt`). */
   jwks: JSONWebKeySet;
   /** The same JWKS as a JSON string (e.g. a `CAIL_IDENTITY_JWKS` env value). */
   jwksJson: string;
-  /** Mint an RS256 identity JWT signed by this kit's private key. */
+  /** Mint an identity JWT signed by this kit's private key. */
   mintIdentityJwt(options: MintTestIdentityJwtOptions): Promise<string>;
 }
 
 /**
- * Create an in-memory RS256 test identity issuer: a fresh keypair, its public
- * JWKS, and a `mintIdentityJwt` that signs identity JWTs verifiable with that
- * JWKS via `verifyIdentityJwt`. Defaults mint a VALID token (canonical
+ * Build the advertised public JWK from named members only. Some runtimes
+ * (workerd) export JWK objects whose absent members exist with `undefined`
+ * values, so the exported object is read member by member, never spread.
+ */
+function publicVerificationJwk(
+  exported: JWK,
+  alg: IdentityJwtAlgorithm,
+  kid: string,
+): JWK {
+  const members =
+    alg === "RS256"
+      ? { kty: "RSA", n: stringFrom(exported.n), e: stringFrom(exported.e) }
+      : { kty: "AKP", pub: stringFrom(exported.pub) };
+  if (Object.values(members).some((member) => member === undefined)) {
+    throw new TypeError(`exported ${alg} public key is missing key members.`);
+  }
+  return { ...members, alg, kid, use: "sig", key_ops: ["verify"] };
+}
+
+/**
+ * Create an in-memory test identity issuer: a fresh keypair, its public JWKS,
+ * and a `mintIdentityJwt` that signs identity JWTs verifiable with that JWKS
+ * via `verifyIdentityJwt`. The key is ML-DSA-87 unless `alg` selects
+ * ML-DSA-44, ML-DSA-65, or RS256. Defaults mint a VALID token (canonical
  * subject, canonical issuer); every payload claim can be overridden — typed
  * options for the common ones (`authTime`, `notBefore`, array `audience`)
  * plus arbitrary set/omit via `claims` — to drive the verifier's fail-closed
  * paths with tokens signed by a REAL key the JWKS advertises. What it will
- * never mint: `alg:"none"`, non-RS256 algorithms, or wrong-key signatures —
- * those are malformed by construction and stay consumer-local.
+ * never mint: `alg:"none"`, a header `alg` other than the key's, or
+ * wrong-key signatures — those are malformed by construction and stay
+ * consumer-local.
  *
  * Keys are generated per call and never persisted — nothing here is secret or
  * reusable outside the test process.
  */
-export async function createTestIdentityIssuer(options?: {
-  kid?: string;
-  issuer?: string;
-}): Promise<TestIdentityIssuer> {
+export async function createTestIdentityIssuer(
+  options?: CreateTestIdentityIssuerOptions,
+): Promise<TestIdentityIssuer> {
   const kid = options?.kid ?? "cail-test-identity-key";
   const issuer = options?.issuer ?? CAIL_CANONICAL_ISSUER;
-  const { privateKey, publicKey } = await generateKeyPair("RS256", {
-    extractable: true,
-  });
-  const publicJwk: JWK = {
-    ...(await exportJWK(publicKey)),
-    alg: "RS256",
-    kid,
-    use: "sig",
-    key_ops: ["verify"],
-  };
+  const requestedAlg = options?.alg === undefined ? "ML-DSA-87" : options.alg;
+  const alg = IDENTITY_JWT_ALGORITHMS.find(
+    (candidate) => candidate === requestedAlg,
+  );
+  if (alg === undefined) {
+    throw new TypeError(
+      `createTestIdentityIssuer alg must be one of ${IDENTITY_JWT_ALGORITHMS.join(", ")}.`,
+    );
+  }
+  const { privateKey, publicKey } = await generateKeyPair(alg);
+  const publicJwk = publicVerificationJwk(await exportJWK(publicKey), alg, kid);
   const jwks: JSONWebKeySet = { keys: [publicJwk] };
 
   return {
     kid,
+    alg,
     issuer,
     jwks,
     jwksJson: JSON.stringify(jwks),
@@ -326,7 +367,7 @@ export async function createTestIdentityIssuer(options?: {
         }
       }
       return new SignJWT(payload)
-        .setProtectedHeader({ alg: "RS256", kid, typ: "JWT" })
+        .setProtectedHeader({ alg, kid, typ: "JWT" })
         .sign(privateKey);
     },
   };

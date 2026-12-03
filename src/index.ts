@@ -1,13 +1,14 @@
 /**
  * @cuny-ai-lab/cail-identity — the CAIL identity-JWT verifier.
  *
- * Pure Web Crypto helpers for the stable CAIL subject and gateway-signed
- * RS256 CAIL identity JWTs.
+ * Pure Web Crypto helpers for the stable CAIL subject and Doorway-signed
+ * RS256 or ML-DSA CAIL identity JWTs.
  *
  * Design contract (see README):
  *   - JOSE/JWT protocol machinery is delegated to `jose`, which uses the same
- *     Web Crypto APIs across Cloudflare Workers, browsers, Bun, and Node >=20.
- *   - Each algorithm is PINNED in code; the token never chooses it.
+ *     Web Crypto APIs across Cloudflare Workers, Bun, and Node.
+ *   - Each verification key carries exactly one algorithm, fixed when the
+ *     JWKS is loaded; a token's header `alg` must equal its key's algorithm.
  *   - Verification key material is passed in — never stored, never logged.
  *   - Invalid tokens fail closed to `null` without revealing a failure reason.
  *     Configuration is loaded separately and remains an owned operator error.
@@ -369,6 +370,7 @@ function isFiniteNumber<Value>(value: Value): value is Value & number {
 }
 
 interface InspectedJwt {
+  alg: IdentityJwtAlgorithm;
   header: JsonRecord;
   payload: JsonRecord;
 }
@@ -376,6 +378,36 @@ interface InspectedJwt {
 const MAX_CLOCK_TOLERANCE_SECONDS = 300;
 const MAX_DATE_SECONDS = 8_640_000_000_000;
 const MIN_RSA_MODULUS_BITS = 2048;
+
+/** Identity-JWT signature algorithms a verification key may carry. */
+export const IDENTITY_JWT_ALGORITHMS = Object.freeze([
+  "RS256",
+  "ML-DSA-44",
+  "ML-DSA-65",
+  "ML-DSA-87",
+] as const);
+export type IdentityJwtAlgorithm = (typeof IDENTITY_JWT_ALGORITHMS)[number];
+type MlDsaAlgorithm = Exclude<IdentityJwtAlgorithm, "RS256">;
+
+/** Encoded ML-DSA public-key sizes (FIPS 204, Table 2), carried in AKP `pub`. */
+const ML_DSA_PUBLIC_KEY_BYTES: Readonly<Record<MlDsaAlgorithm, number>> =
+  Object.freeze({
+    "ML-DSA-44": 1312,
+    "ML-DSA-65": 1952,
+    "ML-DSA-87": 2592,
+  });
+
+function identityJwtAlgorithmFrom<Value>(
+  value: Value,
+): IdentityJwtAlgorithm | undefined {
+  return IDENTITY_JWT_ALGORITHMS.find((algorithm) => algorithm === value);
+}
+
+function mlDsaAlgorithmFrom<Value>(value: Value): MlDsaAlgorithm | undefined {
+  const algorithm = identityJwtAlgorithmFrom(value);
+  return algorithm === undefined || algorithm === "RS256" ? undefined : algorithm;
+}
+
 // JSON root is depth 0; each object member or array index adds one. Values at
 // depth 65 are malformed. This bound is checked iteratively so it does not
 // depend on the JavaScript engine's call stack.
@@ -392,15 +424,19 @@ function isCanonicalBase64url<Value>(value: Value): value is Value & string {
   }
 }
 
-function decodeCanonicalBase64urlUInt<Value>(value: Value): Uint8Array | null {
+function decodeCanonicalBase64url<Value>(value: Value): Uint8Array | null {
   if (!isCanonicalBase64url(value)) return null;
   try {
-    const bytes = base64url.decode(value);
-    // RFC 7518 Base64urlUInt values use the minimum number of octets.
-    return bytes.length > 0 && bytes[0] !== 0 ? bytes : null;
+    return base64url.decode(value);
   } catch {
     return null;
   }
+}
+
+function decodeCanonicalBase64urlUInt<Value>(value: Value): Uint8Array | null {
+  const bytes = decodeCanonicalBase64url(value);
+  // RFC 7518 Base64urlUInt values use the minimum number of octets.
+  return bytes !== null && bytes.length > 0 && bytes[0] !== 0 ? bytes : null;
 }
 
 function hasEligibleRsaPublicNumbers(
@@ -456,14 +492,15 @@ function inspectCailJwt(token: string): InspectedJwt | null {
     const header = parseJsonRecord(decoder.decode(decoded[0]!));
     const payload = parseJsonRecord(decoder.decode(decoded[1]!));
     if (header === null || payload === null) return null;
-    if (snapshotOwnProperty(header, "alg") !== "RS256") return null;
+    const alg = identityJwtAlgorithmFrom(snapshotOwnProperty(header, "alg"));
+    if (alg === undefined) return null;
     const kid = stringFrom(snapshotOwnProperty(header, "kid"));
     if (kid === undefined || kid === "") return null;
     if (Object.hasOwn(header, "crit")) return null;
     const b64 = snapshotOwnProperty(header, "b64");
     if (b64 !== undefined && b64 !== true) return null;
 
-    return { header, payload };
+    return { alg, header, payload };
   } catch {
     return null;
   }
@@ -490,6 +527,8 @@ function hasExactAudience<Value>(value: Value, expected: string): boolean {
   return text !== undefined && text !== "" && text === expected;
 }
 
+// RSA/EC/OKP private members, symmetric key material, and the AKP private
+// seed (RFC 9964). Any of them makes the whole JWKS a configuration error.
 const PRIVATE_JWK_PARAMETERS = [
   "d",
   "p",
@@ -499,31 +538,63 @@ const PRIVATE_JWK_PARAMETERS = [
   "qi",
   "oth",
   "k",
+  "priv",
 ] as const;
 
 function containsPrivateJwkMaterial(value: JsonRecord): boolean {
   return PRIVATE_JWK_PARAMETERS.some((name) => Object.hasOwn(value, name));
 }
 
-interface EligibleRsaVerificationJwk {
+interface EligibleVerificationJwk {
   key: JsonRecord;
   kid: string;
+  alg: IdentityJwtAlgorithm;
+  /** Canonical public-key text (`n.e` or `pub`); equal text is the same key. */
+  material: string;
 }
 
-function snapshotRsaVerificationJwk(
-  value: JsonRecord,
-): EligibleRsaVerificationJwk | null {
-  const kid = stringFrom(snapshotOwnProperty(value, "kid"));
-  if (
-    snapshotOwnProperty(value, "kty") !== "RSA" ||
-    kid === undefined ||
-    kid === ""
-  ) {
-    return null;
-  }
+function rsaPublicKeyMaterial(value: JsonRecord): string | null {
+  const n = snapshotOwnProperty(value, "n");
+  const e = snapshotOwnProperty(value, "e");
+  const modulus = decodeCanonicalBase64urlUInt(n);
+  const exponent = decodeCanonicalBase64urlUInt(e);
+  return modulus !== null &&
+    exponent !== null &&
+    hasEligibleRsaPublicNumbers(modulus, exponent)
+    ? `${stringFrom(n)}.${stringFrom(e)}`
+    : null;
+}
 
-  const alg = snapshotOwnProperty(value, "alg");
-  if (alg !== undefined && alg !== "RS256") return null;
+function mlDsaPublicKeyMaterial(
+  value: JsonRecord,
+  algorithm: MlDsaAlgorithm,
+): string | null {
+  const pub = snapshotOwnProperty(value, "pub");
+  const publicKey = decodeCanonicalBase64url(pub);
+  return publicKey !== null &&
+    publicKey.length === ML_DSA_PUBLIC_KEY_BYTES[algorithm]
+    ? (stringFrom(pub) ?? null)
+    : null;
+}
+
+/**
+ * Type one JWKS entry as exactly one verification algorithm.
+ *
+ * `kty: "RSA"` keys verify RS256 only (`alg` absent or `RS256`). `kty: "AKP"`
+ * keys (RFC 9964) must name one ML-DSA level in `alg` and carry a `pub` of
+ * that level's exact encoded length. Every other key type or algorithm, and
+ * any private member, is ineligible.
+ */
+function snapshotVerificationJwk(
+  value: JsonRecord,
+): EligibleVerificationJwk | null {
+  const kid = stringFrom(snapshotOwnProperty(value, "kid"));
+  if (kid === undefined || kid === "") return null;
+
+  // These checks cover every member Web Crypto's JWK import would reject for
+  // an eligible key, so a key that passes here and still fails to import can
+  // only lack runtime support. A public verification key's `key_ops` is
+  // exactly `["verify"]`; any other usage fails import.
   const use = snapshotOwnProperty(value, "use");
   if (use !== undefined && use !== "sig") return null;
   const keyOps = snapshotOwnProperty(value, "key_ops");
@@ -531,25 +602,98 @@ function snapshotRsaVerificationJwk(
     const keyOpsSnapshot = snapshotStringArray(keyOps);
     if (
       keyOpsSnapshot === null ||
-      new Set(keyOpsSnapshot).size !== keyOpsSnapshot.length ||
-      !keyOpsSnapshot.includes("verify")
+      keyOpsSnapshot.length !== 1 ||
+      keyOpsSnapshot[0] !== "verify"
     ) {
       return null;
     }
   }
+  const ext = snapshotOwnProperty(value, "ext");
+  if (ext !== undefined && ext !== true && ext !== false) return null;
   if (containsPrivateJwkMaterial(value)) return null;
 
-  const modulus = decodeCanonicalBase64urlUInt(snapshotOwnProperty(value, "n"));
-  const exponent = decodeCanonicalBase64urlUInt(snapshotOwnProperty(value, "e"));
-  if (
-    modulus === null ||
-    exponent === null ||
-    !hasEligibleRsaPublicNumbers(modulus, exponent)
-  ) {
-    return null;
+  const kty = snapshotOwnProperty(value, "kty");
+  const alg = snapshotOwnProperty(value, "alg");
+  if (kty === "RSA") {
+    if (alg !== undefined && alg !== "RS256") return null;
+    const material = rsaPublicKeyMaterial(value);
+    return material === null
+      ? null
+      : { key: value, kid, alg: "RS256", material };
   }
+  if (kty === "AKP") {
+    const algorithm = mlDsaAlgorithmFrom(alg);
+    if (algorithm === undefined) return null;
+    const material = mlDsaPublicKeyMaterial(value, algorithm);
+    return material === null
+      ? null
+      : { key: value, kid, alg: algorithm, material };
+  }
+  return null;
+}
 
-  return { key: value, kid };
+/**
+ * Parse one JWKS JSON document into its nonempty `keys` array, or `null`.
+ * The document must be a JSON object within the iterative depth bound.
+ */
+function jwksKeysFrom(jwksText: string) {
+  const parsedJwks = parseJsonRecord(jwksText);
+  if (parsedJwks === null || !isWithinJwksJsonDepth(parsedJwks)) return null;
+  const keyArray = unknownArrayFrom(snapshotOwnProperty(parsedJwks, "keys"));
+  return keyArray === undefined || keyArray.length === 0 ? null : keyArray;
+}
+
+/**
+ * Static WebCrypto feature detection (`SubtleCrypto.supports`). Runtimes that
+ * ship ML-DSA also ship this method; older runtimes lack it, so it is only a
+ * second signal after a failed import.
+ */
+interface SubtleCryptoFeatureDetection {
+  readonly prototype: SubtleCrypto;
+  supports?(operation: string, algorithm: string): boolean;
+}
+
+function subtleCryptoReportsUnsupported(algorithm: MlDsaAlgorithm): boolean {
+  try {
+    const detection: SubtleCryptoFeatureDetection = SubtleCrypto;
+    return (
+      detection.supports?.("importKey", algorithm) === false ||
+      detection.supports?.("verify", algorithm) === false
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isNotSupportedError<Value>(error: Value): boolean {
+  try {
+    return error instanceof DOMException && error.name === "NotSupportedError";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Classify a failed key import. An ML-DSA key whose structure already passed
+ * {@link snapshotVerificationJwk} fails to import only when the runtime lacks
+ * ML-DSA: workerd without `webcrypto_modern_algorithms`, Node before 24.7, or
+ * Bun before 1.4 reject it with a `NotSupportedError`, and runtimes with static
+ * feature detection say so through `SubtleCrypto.supports`.
+ */
+function isUnsupportedAlgorithmImport<Value>(
+  algorithm: IdentityJwtAlgorithm,
+  error: Value,
+): boolean {
+  const mlDsa = mlDsaAlgorithmFrom(algorithm);
+  return (
+    mlDsa !== undefined &&
+    (isNotSupportedError(error) || subtleCryptoReportsUnsupported(mlDsa))
+  );
+}
+
+interface VerificationKey {
+  readonly alg: IdentityJwtAlgorithm;
+  readonly key: CryptoKey;
 }
 
 interface IdentityVerifierConfigSnapshot {
@@ -557,7 +701,7 @@ interface IdentityVerifierConfigSnapshot {
   issuer: string;
   now: number | undefined;
   clockToleranceSeconds: number;
-  keysByKid: ReadonlyMap<string, CryptoKey>;
+  keysByKid: ReadonlyMap<string, VerificationKey>;
 }
 
 declare const identityVerifierConfigBrand: unique symbol;
@@ -583,6 +727,7 @@ const identityVerifierConfigSnapshots = new WeakMap<
 export type IdentityVerifierConfigErrorReason =
   | "jwks_missing"
   | "jwks_malformed"
+  | "runtime_unsupported"
   | "issuer_missing"
   | "issuer_unsupported"
   | "audience_missing"
@@ -592,6 +737,13 @@ export type IdentityVerifierConfigErrorReason =
 export interface LoadIdentityVerifierConfigInput {
   /** Raw JWKS JSON string, e.g. the `CAIL_IDENTITY_JWKS` environment value. */
   jwks: string | undefined;
+  /**
+   * Optional second raw JWKS JSON string, e.g. the `CAIL_IDENTITY_JWKS_NEXT`
+   * environment value, merged with `jwks` during a key rotation. Leave it
+   * `undefined` when unused; any supplied value must be a nonempty JWKS. A kid
+   * present in both documents must name the same algorithm and public key.
+   */
+  jwksNext?: string | undefined;
   /** Exact expected issuer, e.g. the `CAIL_IDENTITY_ISSUER` environment value. */
   issuer: string | undefined;
   /** Required scalar `aud` value for this service. */
@@ -613,6 +765,7 @@ export type LoadIdentityVerifierConfigResult =
 
 interface RawVerifierConfigOptions {
   jwks: unknown;
+  jwksNext: unknown;
   issuer: unknown;
   expectedAudience: unknown;
   supportedIssuers: unknown;
@@ -627,6 +780,7 @@ function snapshotVerifierConfigOptions<Value>(
     if (!isPlainObject(input)) return null;
     return {
       jwks: snapshotOwnProperty(input, "jwks"),
+      jwksNext: snapshotOwnProperty(input, "jwksNext"),
       issuer: snapshotOwnProperty(input, "issuer"),
       expectedAudience: snapshotOwnProperty(input, "expectedAudience"),
       supportedIssuers: snapshotOwnProperty(input, "supportedIssuers"),
@@ -721,29 +875,42 @@ export async function loadIdentityVerifierConfig(
     return { ok: false, reason: "jwks_missing" };
   }
 
-  const parsedJwks = parseJsonRecord(jwksText);
-  if (parsedJwks === null) return { ok: false, reason: "jwks_malformed" };
-  if (!isWithinJwksJsonDepth(parsedJwks)) {
-    return { ok: false, reason: "jwks_malformed" };
-  }
-  const keys = snapshotOwnProperty(parsedJwks, "keys");
-  const keyArray = unknownArrayFrom(keys);
-  if (keyArray === undefined || keyArray.length === 0) {
-    return { ok: false, reason: "jwks_malformed" };
+  const primaryKeys = jwksKeysFrom(jwksText);
+  if (primaryKeys === null) return { ok: false, reason: "jwks_malformed" };
+  let nextKeys: typeof primaryKeys = [];
+  if (raw.jwksNext !== undefined) {
+    const nextText = stringFrom(raw.jwksNext);
+    const parsedNextKeys = nextText === undefined ? null : jwksKeysFrom(nextText);
+    if (parsedNextKeys === null) return { ok: false, reason: "jwks_malformed" };
+    nextKeys = parsedNextKeys;
   }
 
-  const keyRecords: EligibleRsaVerificationJwk[] = [];
-  const keyIds = new Set<string>();
-  for (const key of keyArray) {
-    if (!isPlainObject(key)) {
-      return { ok: false, reason: "jwks_malformed" };
+  // A kid names one key. It may not repeat within a document. It may repeat
+  // across `jwks` and `jwksNext` only for the same algorithm and public key,
+  // so a rotation can move the incoming key from `jwksNext` into `jwks`
+  // before deleting `jwksNext`, one variable update at a time.
+  const keyRecords = new Map<string, EligibleVerificationJwk>();
+  for (const documentKeys of [primaryKeys, nextKeys]) {
+    const documentKids = new Set<string>();
+    for (const key of documentKeys) {
+      if (!isPlainObject(key)) {
+        return { ok: false, reason: "jwks_malformed" };
+      }
+      const eligibleKey = snapshotVerificationJwk(key);
+      if (eligibleKey === null || documentKids.has(eligibleKey.kid)) {
+        return { ok: false, reason: "jwks_malformed" };
+      }
+      documentKids.add(eligibleKey.kid);
+      const admitted = keyRecords.get(eligibleKey.kid);
+      if (admitted === undefined) {
+        keyRecords.set(eligibleKey.kid, eligibleKey);
+      } else if (
+        admitted.alg !== eligibleKey.alg ||
+        admitted.material !== eligibleKey.material
+      ) {
+        return { ok: false, reason: "jwks_malformed" };
+      }
     }
-    const eligibleKey = snapshotRsaVerificationJwk(key);
-    if (eligibleKey === null || keyIds.has(eligibleKey.kid)) {
-      return { ok: false, reason: "jwks_malformed" };
-    }
-    keyIds.add(eligibleKey.kid);
-    keyRecords.push(eligibleKey);
   }
 
   const issuer = stringFrom(raw.issuer);
@@ -803,17 +970,23 @@ export async function loadIdentityVerifierConfig(
   // read below, and the parsed JWKS is never exposed through the config, so
   // recursively freezing ignored metadata would add work without protecting
   // the immutable verifier snapshot.
-  const keysByKid = new Map<string, CryptoKey>();
-  try {
-    for (const { key, kid } of keyRecords) {
-      const imported = await importJWK(key, "RS256");
-      if (imported instanceof Uint8Array || imported.type !== "public") {
-        return { ok: false, reason: "jwks_malformed" };
-      }
-      keysByKid.set(kid, imported);
+  const keysByKid = new Map<string, VerificationKey>();
+  for (const { key, kid, alg } of keyRecords.values()) {
+    let imported: Awaited<ReturnType<typeof importJWK>>;
+    try {
+      imported = await importJWK(key, alg);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: isUnsupportedAlgorithmImport(alg, error)
+          ? "runtime_unsupported"
+          : "jwks_malformed",
+      };
     }
-  } catch {
-    return { ok: false, reason: "jwks_malformed" };
+    if (imported instanceof Uint8Array || imported.type !== "public") {
+      return { ok: false, reason: "jwks_malformed" };
+    }
+    keysByKid.set(kid, Object.freeze({ alg, key: imported }));
   }
 
   // SAFETY: every field was validated above, and the frozen object is branded
@@ -822,7 +995,7 @@ export async function loadIdentityVerifierConfig(
     expectedAudience,
     issuer,
     clockToleranceSeconds,
-    keyIds: Object.freeze([...keyIds]),
+    keyIds: Object.freeze([...keyRecords.keys()]),
   }) as IdentityVerifierConfig;
   identityVerifierConfigSnapshots.set(config, {
     expectedAudience,
@@ -846,8 +1019,9 @@ async function verifyIdentityJwtInternal<Value>(
 
   const kid = stringFrom(snapshotOwnProperty(inspected.header, "kid"));
   if (kid === undefined) return null;
-  const key = config.keysByKid.get(kid);
-  if (key === undefined) return null;
+  const verificationKey = config.keysByKid.get(kid);
+  if (verificationKey === undefined) return null;
+  if (verificationKey.alg !== inspected.alg) return null;
 
   const exp = snapshotOwnProperty(inspected.payload, "exp");
   const aud = snapshotOwnProperty(inspected.payload, "aud");
@@ -864,8 +1038,8 @@ async function verifyIdentityJwtInternal<Value>(
   if (!isCailSubject(sub)) return null;
 
   try {
-    await jwtVerify(tokenText, key, {
-      algorithms: ["RS256"],
+    await jwtVerify(tokenText, verificationKey.key, {
+      algorithms: [verificationKey.alg],
       audience: config.expectedAudience,
       issuer: config.issuer,
       requiredClaims: ["exp", "sub"],
@@ -905,7 +1079,8 @@ async function verifyIdentityJwtInternal<Value>(
 }
 
 /**
- * Verify a CAIL RS256 identity JWT using an immutable validated snapshot.
+ * Verify a CAIL identity JWT using an immutable validated snapshot. The token
+ * header's `alg` must equal the algorithm of the key its `kid` selects.
  *
  * Invalid tokens return `null`. Passing anything other than a snapshot from
  * {@link loadIdentityVerifierConfig} is a programmer/configuration error and
@@ -960,7 +1135,9 @@ interface IdentityKeyring {
   gatewayJwt?: string;
 }
 
-const KEYRING_JWT_MAX_LENGTH = 8_192;
+// ML-DSA-87 identity JWTs are about 6.5 KB; 16 KiB keeps a bound with room
+// for claims.
+const KEYRING_JWT_MAX_LENGTH = 16_384;
 const COMPACT_JWS_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 function isCompactJwsToken<Value>(value: Value): value is Value & string {
